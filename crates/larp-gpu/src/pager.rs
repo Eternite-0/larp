@@ -810,6 +810,22 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
     unsafe { map.add(16 + 24 * i).cast::<u64>() }
 }
 
+/// Budget estimate before any hand-out: blocks by their 64 KiB, the
+/// slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
+/// KiB pages they would fill together.
+fn map_budget_bytes(sizes: impl Iterator<Item = u64>) -> u64 {
+    let (mut slots, mut blocks) = (0u32, 0u64);
+    for size in sizes {
+        let rounded = size.wrapping_add(4095);
+        if rounded < 0x10000 {
+            slots = slots.wrapping_add((rounded & 0xF000) as u32);
+        } else {
+            blocks = blocks.wrapping_add(round64k(size));
+        }
+    }
+    blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000))
+}
+
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
 /// the map gets its memory (the destination of each written in the map,
 /// the map's base the first chunk's), or none does. True if they did.
@@ -819,25 +835,15 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// `physical_count` at +1, the base at +8, the chunks from +16), alive and
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
-    let t = Locked::take();
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
-    // The title's estimate before any hand-out: blocks by their 64 KiB, the
-    // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
-    // KiB pages they would fill together.
-    let (mut slots, mut blocks) = (0u32, 0u64);
-    for i in 0..count {
-        let s = size(i);
-        if s.wrapping_add(4095) < 0x10000 {
-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
-        } else {
-            blocks = blocks.wrapping_add(round64k(s));
-        }
-    }
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
+    // The caller owns the map for this call. Estimate its size before
+    // taking the shared title lock, then check the current pool under it.
+    let total = map_budget_bytes((0..count).map(size));
+    let t = Locked::take();
     if t.used().wrapping_add(total) > t.budget() {
         t.starve();
         refuse(REFUSED_BUDGET, total);
@@ -1262,6 +1268,16 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn map_budget_rounds_small_chunks_together_and_blocks_separately() {
+        assert_eq!(map_budget_bytes([].into_iter()), 0);
+        assert_eq!(map_budget_bytes([0, 0].into_iter()), 0);
+        assert_eq!(map_budget_bytes([61440, 4096].into_iter()), PAGE as u64);
+        assert_eq!(map_budget_bytes([61441, 4096].into_iter()), 2 * PAGE as u64);
+        assert_eq!(map_budget_bytes([61440, 4097, 65537].into_iter()), 4 * PAGE as u64);
+        assert_eq!(map_budget_bytes([1; 510].into_iter()), 32 * PAGE as u64);
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
